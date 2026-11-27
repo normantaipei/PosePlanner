@@ -23,6 +23,10 @@ description: >-
 
 > 想做**拍攝計劃書**（挑場地 + 從庫挑 pose + 出一份 PDF）時，直接看下方
 > 「## 拍攝計劃書（make_plan）」整個流程。
+>
+> ⭐ **使用者偏好的制式文件是「拍攝清單（make_shotlist）」**：先給一大批候選圖讓他挑，
+> 他再分成「必拍」與「可拍」。要為一場拍攝出參考文件時，**預設走下方「## 拍攝清單（make_shotlist）」**；
+> 只有使用者要完整計劃書（場地研究、時間表、Look 分頁）時才用 make_plan。
 
 ## 儲存後端：二選一
 
@@ -264,6 +268,40 @@ python3 scripts/backend.py delete --ids 3,7 --confirm
 ```
 失敗（連不到 server、token 非讀寫）就**據實回報**，別假裝刪好了。
 
+## 拍攝清單（make_shotlist）— 制式文件
+
+使用者偏好的拍攝參考文件格式。版面：**封面 → 必拍卡片（大圖＋動作說明＋□已拍）→ 可拍卡片
+（虛線框、圖較小）→ 沒選到的候選當動作參考（分單人／雙人多人）→ 棚景現場圖**。
+一份 `shotlist.json` 走完整個流程，**兩段式**：
+
+### 1. 給一大批候選（先多給，讓使用者挑）
+照「## 檢索（搜尋庫）」從庫裡挑**貼合主題的大量候選**（幾十到上百張都可以；依人數、角色、
+場景、情緒多角度撈，寧可多給）。寫進 `shotlist.json` 的 `candidates`：
+```bash
+python3 scripts/make_shotlist.py --skeleton > shotlist.json   # 範本
+```
+- `candidates`: `[{"id": "2423", "cap": "8～14 字短圖說", "people": "單人"}]`。
+  `cap`／`people` 省略時會從 selfhost 自動補（people 取 `people_count` tag）；**本地沒有的縮圖會自動抓**到
+  `poselib`（預設 `reference/poselib/p<id>.jpg`）。
+- 出候選挑圖單，傳給使用者：
+  ```bash
+  python3 scripts/make_shotlist.py --spec shotlist.json --pick   # → <output>_候選.pdf
+  ```
+  每格大字標圖號、短圖說、「□ 必拍 □ 可拍」，一頁約 20 張。
+
+### 2. 使用者回覆圖號 → 寫 must / may → 出正式清單
+- 使用者會說哪些**必拍**、哪些**可拍**（可能兩張合成一組、或丟自己的圖/同人圖進來）。
+- 寫進 `must` / `may`：`{"imgs": ["15","16"], "desc": "動作說明"}`。`imgs` 純數字＝圖號，
+  其他字串＝相對 spec 的本地圖（例 `reference/extra/x.png`）；非庫圖可在 `labels` 或 `label` 給顯示名稱。
+- `desc` 寫**動作**（誰對誰做什麼、構圖、光線），一兩句；使用者給了文字就**照他的文字用**。
+  原圖的道具/背景跟本次拍攝不同時，寫出替代做法（例：櫻花→棚內白花當前景）。
+- 有棚景照片就填 `venue`（`note` + `items[{img, cap}]`）。
+  ```bash
+  python3 scripts/make_shotlist.py --spec shotlist.json          # → <output>.pdf
+  ```
+- 編號：必拍 01 起，可拍接續編號。使用者之後說「09 移掉」「14 說明改成…」時直接改 spec 重跑。
+- 渲染後用 `pdftoppm` 看一下版面；卡片、參考圖都有 `break-inside: avoid`，不會被切半。
+
 ## 拍攝計劃書（make_plan）
 
 使用者說「幫我規劃在 ○○ 的拍攝 / 做一份拍攝計劃書 / shooting plan」時，把「**研究場地 →
@@ -357,5 +395,7 @@ python3 scripts/make_plan.py --plan plan.json --pdf 拍攝計劃.pdf --embed --m
 - `scripts/vecdb.py`：sqlite-vec 載入層（挑平台二進位、必要時 re-exec 到可用 python）。
 - `scripts/make_plan.py`：把 `plan.json` 渲染成 acosta 風格的拍攝計劃書 HTML/PDF
   （`--skeleton` 產骨架 / `--plan … --pdf …` 出 PDF / `--embed` 內嵌圖）。**已實作**。
+- `scripts/make_shotlist.py`：**制式拍攝清單**（必拍／可拍／動作參考／棚景）。`--skeleton` 範本、
+  `--spec shotlist.json --pick` 出候選挑圖單、`--spec shotlist.json` 出正式清單；缺縮圖自動從 selfhost 抓。**已實作**。
 - `scripts/crop_ui.py`：把手機 App 截圖上下的 UI 外框裁掉只留主圖（自動偵測，可手動覆寫邊界）。**已實作**。
 - `scripts/update_profile.py`：重算審美畫像（Phase 2，未實作）
