@@ -66,6 +66,7 @@ python3 scripts/backend.py status            # 確認連得到
 | POST | `/images` | 收**一張原圖 + metadata** 直接入庫（去重、產縮圖、存原圖） | 讀寫 |
 | POST | `/fragments` | 遷移用：收一個舊版 Google Drive 模式的 fragment zip 回放併庫（只帶縮圖） | 讀寫 |
 | PUT | `/poses/{id}/tags` | 改一張 pose 的 tags（整批替換 / 只新增 / 只移除） | 讀寫 |
+| PUT | `/poses/{id}/image` | 原地換圖：同一個 id 換成另一張圖（id 不變、不留空號） | 讀寫 |
 | GET | `/search?q=&tag=&limit=` | tag + 關鍵字粗篩候選（語意排序交給 Claude） | 讀取 |
 | GET | `/thumbs/{hash}.jpg` | 取縮圖 | 讀取 |
 | GET | `/images/{hash}.ext` | 取原圖 | 讀取 |
@@ -119,6 +120,30 @@ curl -X PUT http://localhost:8000/poses/42/tags \
 curl -X PUT http://localhost:8000/poses/42/tags \
     -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
     -d '{"add":[{"category":"emotion","name":"開朗"}],"remove":[{"category":"framing","name":"全身"}]}'
+```
+
+`/poses/{id}/image` 原地換圖（multipart，欄位同 `/images`：`file`、`description`、`tags`，選填
+`creators` / `embedding` / `embedding_model`）。用在「一張拼貼圖切開後，讓其中一格沿用原編號」這類情況：
+刪圖再入庫會留下空號，換圖不會。
+
+- 換掉：原圖、縮圖、`content_hash`、`description`，`tags` 整批替換；舊原圖與舊縮圖從磁碟移除。
+- 保留：`id`、`source`、`favorite`、`rating`、入庫時間；`creators` 沒給就保留原本的。
+- 新圖已是庫裡另一張 pose → `409`，不動任何資料；id 不存在 → `404`。
+- 回傳 `{"id", "status": "replaced", "content_hash", "old_hash", "source"}`。
+
+```bash
+curl -X PUT http://localhost:8000/poses/42/image \
+    -H "Authorization: Bearer $TOKEN" \
+    -F file=@panel_1.jpg -F description="…" \
+    -F 'tags=[{"category":"people_count","name":"單人"}]'
+```
+
+skill 端對應指令（預設 dry-run，`--confirm` 才執行）：
+
+```bash
+python3 scripts/backend.py replace --manifest replace.json            # 預覽
+python3 scripts/backend.py replace --manifest replace.json --confirm  # 執行
+# replace.json：[{"pose_id": 42, "image": "panel_1.jpg", "description": "…", "tags": [...]}]
 ```
 
 ### 權限：兩組 token

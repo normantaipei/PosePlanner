@@ -496,6 +496,70 @@ def get_pose(conn: psycopg.Connection, pose_id: int) -> dict | None:
     }
 
 
+def replace_pose_image(
+    conn: psycopg.Connection, pose_id: int, entry: dict, dims: set[str]
+) -> tuple[dict | None, str]:
+    """原地換圖：同一個 pose id 換成另一張圖（例：把拼貼圖換成切出來的其中一格），
+    不刪不增、id 不變，所以不會留下空號。
+
+    換掉：image_path / thumbnail_path / thumb_w / thumb_h / content_hash / description，
+    tags 整批替換成 entry["tags"]；敘述變了，舊 embedding 一律清掉（entry 有給新的才寫入）。
+    保留：id / source / favorite / rating / created_at；creators 只有 entry 帶
+    "creators"（list）時才整批替換，否則原樣保留。
+
+    回傳 (info, 狀態)：
+      'replaced' → info = {id, source, old_hash, old_image_path, old_thumbnail_path}
+                   （old_* 給呼叫端清舊檔；source 是這筆沿用的來源）
+      'missing'  → 沒有這個 id，info = None
+      'conflict' → 新圖的 content_hash 已被另一張 pose 佔用，info = {"id": 那張的 id}
+      'error'    → 缺 content_hash / description / tags，info = None
+    """
+    content_hash = (entry.get("content_hash") or "").strip()
+    description = (entry.get("description") or "").strip()
+    tags = entry.get("tags") or []
+    if not content_hash or not description or not tags:
+        return None, "error"
+
+    row = conn.execute(
+        "SELECT content_hash, image_path, thumbnail_path, source FROM poses "
+        "WHERE id=%s FOR UPDATE",
+        (pose_id,),
+    ).fetchone()
+    if not row:
+        return None, "missing"
+    old_hash, old_image, old_thumb, source = row
+
+    other = conn.execute(
+        "SELECT id FROM poses WHERE content_hash=%s AND id<>%s", (content_hash, pose_id)
+    ).fetchone()
+    if other:
+        return {"id": other[0]}, "conflict"
+
+    emb = _embedding_literal(entry.get("embedding"))
+    conn.execute(
+        "UPDATE poses SET image_path=%s, thumbnail_path=%s, thumb_w=%s, thumb_h=%s, "
+        "description=%s, content_hash=%s, embedding=%s, embedding_model=%s WHERE id=%s",
+        (
+            entry.get("image_path"),
+            entry.get("thumbnail_path"),
+            entry.get("thumb_w"),
+            entry.get("thumb_h"),
+            description,
+            content_hash,
+            emb,
+            entry.get("embedding_model") if emb else None,
+            pose_id,
+        ),
+    )
+    update_pose_tags(conn, pose_id, dims, replace=tags)
+    if isinstance(entry.get("creators"), list):
+        update_pose_creators(conn, pose_id, replace=entry["creators"])
+    return {
+        "id": pose_id, "source": source, "old_hash": old_hash,
+        "old_image_path": old_image, "old_thumbnail_path": old_thumb,
+    }, "replaced"
+
+
 def delete_pose(conn: psycopg.Connection, pose_id: int) -> dict | None:
     """刪一張 pose。pose_tags / pose_creators 靠 FK ON DELETE CASCADE 連帶清掉；
     tags.usage_count 在刪 pose_tags 前先補扣。回傳被刪 pose 的 {id, content_hash,

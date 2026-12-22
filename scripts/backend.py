@@ -144,10 +144,11 @@ def _get_json(sh: dict, path: str, params: list[tuple[str, str]] | None = None) 
     return json.loads(body.decode("utf-8"))
 
 
-def _post_multipart(sh: dict, path: str, fields: dict, files: list, timeout: int = 120) -> tuple[int, object]:
+def _post_multipart(sh: dict, path: str, fields: dict, files: list, timeout: int = 120,
+                    method: str = "POST") -> tuple[int, object]:
     url = sh["base_url"].rstrip("/") + path
     body, ctype = _multipart_body(fields, files)
-    status, raw = _request("POST", url, headers=_auth_headers(sh), data=body,
+    status, raw = _request(method, url, headers=_auth_headers(sh), data=body,
                            content_type=ctype, timeout=timeout)
     try:
         parsed = json.loads(raw.decode("utf-8"))
@@ -421,6 +422,71 @@ def cmd_delete(args) -> None:
     print(f"\n刪除完成（私有 DB）：成功 {deleted}，失敗 {errors}。")
 
 
+def cmd_replace(args) -> None:
+    """selfhost：原地換圖（PUT /poses/{id}/image）——pose 的 id 不變、不留空號。
+    manifest 每筆要有 pose_id + image + description + tags（creators 選填；不給＝保留原本的）。
+    source / favorite / rating / 入庫時間一律沿用原本那筆。預設 dry-run，--confirm 才真的換。"""
+    sh = require_selfhost(load_config())
+    manifest_path = Path(args.manifest).expanduser()
+    if not manifest_path.exists():
+        raise SystemExit(f"找不到 manifest：{manifest_path}")
+    base_dir = manifest_path.parent
+    base = sh["base_url"].rstrip("/")
+
+    jobs: list[tuple[int, Path, dict]] = []
+    for entry in _read_manifest(manifest_path):
+        pid = entry.get("pose_id")
+        img_field = entry.get("image")
+        if not isinstance(pid, int) or not img_field:
+            raise SystemExit(f"每筆都要有 pose_id（整數）與 image：{entry}")
+        src = Path(img_field).expanduser()
+        if not src.is_absolute():
+            src = base_dir / src
+        if not src.exists():
+            raise SystemExit(f"找不到圖：{img_field}")
+        if not (entry.get("description") or "").strip() or not entry.get("tags"):
+            raise SystemExit(f"#{pid}：description / tags 不可空")
+        jobs.append((pid, src, entry))
+    if len({j[0] for j in jobs}) != len(jobs):
+        raise SystemExit("manifest 裡有重複的 pose_id。")
+
+    print(f"將原地換圖 {len(jobs)} 張（id 不變；舊原圖 + 舊縮圖會從 server 移除）：")
+    for pid, src, entry in jobs:
+        status, raw = _request("GET", f"{base}/poses/{pid}", headers=_auth_headers(sh))
+        if status == 404:
+            raise SystemExit(f"找不到 #{pid}，整批不執行。")
+        if status >= 400:
+            raise SystemExit(f"查 #{pid} 失敗（{status}）：{raw.decode(errors='ignore')[:200]}")
+        cur = json.loads(raw.decode("utf-8"))
+        print(f"  • #{pid}  {(cur.get('description') or '')[:28]}…  →  {src.name}")
+
+    if not args.confirm:
+        print("\n— 這是預覽（dry-run），還沒換任何東西。得到使用者明確同意後，再加 --confirm 重跑。")
+        return
+
+    done = errors = 0
+    for pid, src, entry in jobs:
+        fields = {
+            "description": entry["description"].strip(),
+            "tags": json.dumps(entry["tags"], ensure_ascii=False),
+        }
+        if isinstance(entry.get("creators"), list):
+            fields["creators"] = json.dumps(entry["creators"], ensure_ascii=False)
+        if entry.get("embedding"):
+            fields["embedding"] = json.dumps(entry["embedding"])
+            if entry.get("embedding_model"):
+                fields["embedding_model"] = entry["embedding_model"]
+        status, parsed = _post_multipart(sh, f"/poses/{pid}/image", fields,
+                                         [("file", src.name, src.read_bytes())], method="PUT")
+        if status >= 400:
+            errors += 1; print(f"  ✗ #{pid} 換圖失敗（{status}）：{parsed}")
+            if status == 405:
+                raise SystemExit("server 還沒有 PUT /poses/{id}/image——請先把 server 更新到含這支 API 的版本。")
+        else:
+            done += 1; print(f"  ✓ #{pid} ← {src.name}")
+    print(f"\n換圖完成（私有 DB）：成功 {done}，失敗 {errors}。")
+
+
 def _md_cell(text: str) -> str:
     return (text or "").replace("\\", "\\\\").replace("|", "\\|").replace("\n", " ").strip()
 
@@ -537,6 +603,12 @@ def main() -> None:
     pd.add_argument("--confirm", action="store_true",
                     help="確認刪除：實際送 DELETE（沒給就只做 dry-run 預覽）")
     pd.set_defaults(func=cmd_delete)
+
+    prp = sub.add_parser("replace", help="selfhost：原地換圖（id 不變、不留空號），預設 dry-run")
+    prp.add_argument("--manifest", required=True,
+                     help="JSON 陣列，每筆 {pose_id, image, description, tags[, creators]}")
+    prp.add_argument("--confirm", action="store_true", help="真的執行（不加＝只預覽）")
+    prp.set_defaults(func=cmd_replace)
 
     psr = sub.add_parser("search", help="selfhost：對 server /search 粗篩候選")
     psr.add_argument("query", nargs="?", default="")

@@ -12,6 +12,7 @@
   POST /fragments  (multipart)      遷移用：收一個舊版 Google Drive 模式的 fragment zip，回放併庫
   PUT  /poses/{id}/tags  (json)     改一張 pose 的 tags（整批替換 / 只新增 / 只移除）
   PUT  /poses/{id}/creators (json)  改一張 pose 的創作者（模特兒 / 攝影師…；整批替換 / 增 / 移除）
+  PUT  /poses/{id}/image (multipart) 原地換圖：同一個 id 換成另一張圖（不留空號；source/收藏/評分保留）
   GET  /poses/{id}                  取一張 pose 摘要（刪除前 dry-run 確認用）
   DELETE /poses/{id}                刪一張 pose（連帶清 tags/creators + 磁碟原圖縮圖；需讀寫 token）
   GET  /search?q=&tag=&limit=       tag + 關鍵字粗篩候選（語意排序交給 Claude）
@@ -21,7 +22,8 @@
 
 讀取端點（/stats /search /thumbs）需『讀取』token（讀寫或唯讀皆可），可對外網開放。
 原圖 /images/{name} 需『讀寫』token。所有「寫入 DB」的端點（POST /images、
-POST /fragments、PUT /poses/{id}/tags、PUT /poses/{id}/creators、DELETE /poses/{id}）
+POST /fragments、PUT /poses/{id}/tags、PUT /poses/{id}/creators、PUT /poses/{id}/image、
+DELETE /poses/{id}）
 除了讀寫 token，還**僅限區網**（require_write_lan，看真實 TCP 對端 IP）——對外網只開放
 web 搜尋。token 未設定則不檢查，僅建議在純內網時這樣。/search、/stats 另有速率限制。
 """
@@ -539,6 +541,126 @@ async def update_pose_creators(
     if result is None:
         raise HTTPException(status_code=404, detail="找不到這張 pose")
     return JSONResponse({"id": pose_id, **result})
+
+
+@app.put("/poses/{pose_id}/image")
+async def replace_pose_image(
+    pose_id: int,
+    file: UploadFile = File(...),
+    description: str = Form(...),
+    tags: str = Form(...),                       # JSON 陣列：[{"category","name"}, ...]
+    creators: str | None = Form(default=None),   # 選配 JSON 陣列；不給＝保留原本的創作者
+    embedding: str | None = Form(default=None),  # 選配 JSON 陣列（384 維）
+    embedding_model: str | None = Form(default=None),
+    _: None = Depends(require_write_lan),
+) -> JSONResponse:
+    """原地換圖：把既有 pose 的圖換成上傳的這張，**id 不變**（不會留空號）。
+
+    用途：一張拼貼圖切開後，讓其中一格沿用原編號，其餘格再用 POST /images 新增。
+    換掉原圖 / 縮圖 / content_hash / description，tags 整批替換；
+    保留 id / source / favorite / rating / created_at，creators 沒給就保留。
+    新圖的 content_hash 若已是別張 pose → 409（不動任何資料）。
+    回傳 {id, status:"replaced", content_hash, old_hash, source}——source 是這筆沿用的來源，
+    讓呼叫端能把同一個來源帶給切出來的其他格（讀取端點不回傳 source，所以從這裡給）。
+    """
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="空檔案")
+    try:
+        tag_list = json.loads(tags)
+        assert isinstance(tag_list, list)
+    except Exception:
+        raise HTTPException(status_code=400, detail="tags 必須是 JSON 陣列")
+    if not description.strip() or not tag_list:
+        raise HTTPException(status_code=400, detail="description / tags 不可空")
+
+    creator_list: list | None = None
+    if creators:
+        try:
+            creator_list = json.loads(creators)
+            assert isinstance(creator_list, list)
+        except Exception:
+            raise HTTPException(status_code=400, detail="creators 必須是 JSON 陣列")
+
+    content_hash = hashlib.sha256(raw).hexdigest()
+    ext = Path(file.filename or "").suffix.lower()
+    if ext not in IMAGE_EXTS:
+        ext = ".jpg"
+
+    # 先把新圖 / 新縮圖寫進磁碟（檔名＝hash，不會蓋到舊圖）；記下是不是這次才建的，
+    # DB 那步失敗時才知道哪些檔可以安全收掉。
+    img_dst = IMAGES_DIR / f"{content_hash}{ext}"
+    thumb_dst = THUMBS_DIR / f"{content_hash}.jpg"
+    new_img = not img_dst.exists()
+    new_thumb = not thumb_dst.exists()
+    if new_img:
+        img_dst.write_bytes(raw)
+    thumb_rel = thumb_w = thumb_h = None
+    tdims = make_thumbnail(raw, thumb_dst)
+    if tdims:
+        thumb_rel = f"thumbs/{content_hash}.jpg"
+        thumb_w, thumb_h = tdims
+
+    emb = None
+    if embedding:
+        try:
+            emb = json.loads(embedding)
+        except Exception:
+            emb = None
+
+    entry = {
+        "content_hash": content_hash,
+        "description": description,
+        "tags": tag_list,
+        "creators": creator_list,
+        "image_path": f"images/{content_hash}{ext}",
+        "thumbnail_path": thumb_rel,
+        "thumb_w": thumb_w,
+        "thumb_h": thumb_h,
+        "embedding": emb,
+        "embedding_model": embedding_model,
+    }
+
+    def _discard_new_files() -> None:
+        for created, path in ((new_img, img_dst), (new_thumb, thumb_dst)):
+            if created:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    dims = db.known_categories()
+    try:
+        with db.pool().connection() as conn:
+            info, state = db.replace_pose_image(conn, pose_id, entry, dims)
+    except Exception:
+        _discard_new_files()
+        raise
+    if state != "replaced":
+        _discard_new_files()
+        if state == "missing":
+            raise HTTPException(status_code=404, detail="找不到這張 pose")
+        if state == "conflict":
+            raise HTTPException(
+                status_code=409, detail=f"這張圖已經在庫裡（#{info['id']}），不能換過來"
+            )
+        raise HTTPException(status_code=400, detail="description / tags 不可空")
+
+    # DB 已換成新圖；舊檔沒人用了才刪（同一張圖重傳時新舊同檔，不能刪）。
+    for rel, keep in (
+        (info.get("old_image_path"), entry["image_path"]),
+        (info.get("old_thumbnail_path"), entry["thumbnail_path"]),
+    ):
+        if rel and rel != keep:
+            try:
+                (DATA_DIR / rel).unlink(missing_ok=True)
+            except OSError:
+                pass
+    return JSONResponse({
+        "id": pose_id, "status": "replaced",
+        "content_hash": content_hash, "old_hash": info.get("old_hash"),
+        "source": info.get("source"),
+    })
 
 
 @app.get("/poses/{pose_id}")
