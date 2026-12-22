@@ -6,6 +6,10 @@
 
   - Twitter / X：走公開的 syndication endpoint（cdn.syndication.twimg.com），
     這支是給「嵌入推文」用的，免登入、免 token 申請。
+    ⚠ 2026-12-21 起這支端點對本腳本一律回 403：官方嵌入元件的請求多了一組混淆
+    簽章參數，腳本沒有（也不打算偽造）。改走「瀏覽器路線」：用瀏覽器開官方嵌入頁
+    https://platform.twitter.com/embed/Tweet.html?id=<推文ID>，從頁面讀出 caption 與
+    pbs.twimg.com/media/<ID> 圖片網址，再用 --image-url 交給本腳本下載（見下方用法）。
   - Instagram：走免登入的 /p/<code>/media/?size=l（轉址到實際圖檔）。只拿得到封面、
     抓不到 caption（IG 改成 JS 殼了）；caption 請用 --caption 自己貼。
   - Facebook：FB 對匿名請求把貼文圖鎖死（只會漏出粉專頭像），純免登入幾乎抓不到。
@@ -24,6 +28,12 @@
   # 直接吐給入庫流程用的 manifest 骨架（每張圖一筆，已填 source/description=caption）
   python3 scripts/fetch_post.py "https://www.instagram.com/p/XXXX/" \
       --out /tmp/poseplanner/ --manifest-skeleton
+
+  # 瀏覽器路線：圖片網址已由瀏覽器從貼文頁讀出，這裡只負責下載、命名、吐骨架。
+  # X 可只給 media ID（自動換成原圖）；FB / IG 給頁面上 <img> 的完整網址（要加引號）。
+  python3 scripts/fetch_post.py "https://x.com/user/status/123" \
+      --image-url <mediaID_1> --image-url <mediaID_2> \
+      --caption "從頁面讀到的貼文文字" --manifest-skeleton
 
 輸出 JSON
 ─────────
@@ -300,6 +310,49 @@ def fetch_facebook(url: str, out_dir: str, caption: str = "") -> dict:
     }
 
 
+# ── 瀏覽器路線：圖片網址由瀏覽器從貼文頁讀出，這裡只下載與命名 ────────────────
+def _twitter_orig(u: str) -> tuple[str, str]:
+    """把 pbs.twimg.com 的圖（或單獨一個 media ID）換成原圖網址，回傳 (網址, 副檔名)。"""
+    if not u.startswith("http"):
+        return f"https://pbs.twimg.com/media/{u}?format=jpg&name=orig", ".jpg"
+    m = re.search(r"pbs\.twimg\.com/media/([A-Za-z0-9_-]+)(?:\.(\w+))?", u)
+    if not m:
+        return u, ".jpg"
+    q = re.search(r"[?&]format=(\w+)", u)
+    fmt = (q.group(1) if q else m.group(2)) or "jpg"
+    return f"https://pbs.twimg.com/media/{m.group(1)}?format={fmt}&name=orig", f".{fmt}"
+
+
+def fetch_from_urls(url: str, out_dir: str, platform: str, img_urls: list[str]) -> dict:
+    if platform == "twitter":
+        tid = _tweet_id(url)
+        slug, post_url = f"x_{tid}", f"https://x.com/i/status/{tid}"
+    else:
+        tail = url.split("?")[0].rstrip("/").split("/")[-1]
+        tail = re.sub(r"[^A-Za-z0-9_-]", "", tail) or "post"
+        slug, post_url = f"{'fb' if platform == 'facebook' else 'ig'}_{tail}", url
+
+    images = []
+    for idx, u in enumerate(img_urls, 1):
+        ext = ".jpg"
+        if platform == "twitter":
+            u, ext = _twitter_orig(u)
+        dest = os.path.join(out_dir, f"poseplanner_{slug}_{idx}{ext}")
+        try:
+            _download(u, dest)
+            images.append(dest)
+        except Exception as e:  # noqa: BLE001
+            print(f"⚠ 下載失敗 {u}：{e}", file=sys.stderr)
+
+    return {
+        "platform": platform,
+        "post_url": post_url,
+        "author": "",
+        "caption": "",
+        "images": images,
+    }
+
+
 # ── gallery-dl 後援（選配，覆蓋率更好；FB / IG 多圖靠它） ──────────────────────
 def fetch_gallery_dl(
     url: str, out_dir: str, platform: str, cookies_from_browser: str = ""
@@ -373,13 +426,22 @@ def main() -> int:
         action="store_true",
         help="輸出入庫 manifest 骨架（每張圖一筆，待你看圖補 description/tags）",
     )
+    ap.add_argument(
+        "--image-url",
+        action="append",
+        default=[],
+        metavar="URL",
+        help="瀏覽器路線：直接給圖片網址（可重複），跳過貼文擷取只做下載。X 可只給 media ID",
+    )
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
     platform = detect_platform(args.url)
 
     try:
-        if args.gallery_dl:
+        if args.image_url:
+            result = fetch_from_urls(args.url, args.out, platform, args.image_url)
+        elif args.gallery_dl:
             result = fetch_gallery_dl(
                 args.url, args.out, platform, cookies_from_browser=args.cookies_from_browser
             )
@@ -394,6 +456,14 @@ def main() -> int:
             result["caption"] = args.caption
     except urllib.error.HTTPError as e:
         print(f"✗ HTTP {e.code}：{e.reason}（貼文可能私人/已刪，或平台限流）", file=sys.stderr)
+        if platform == "twitter" and e.code == 403 and not args.image_url:
+            print(
+                "  X 的 syndication 端點自 2026-12-21 起對本腳本一律 403（不是限流，重試無用）。\n"
+                "  請改走瀏覽器路線：開 https://platform.twitter.com/embed/Tweet.html?id="
+                f"{_tweet_id(args.url)}\n"
+                "  讀出 caption 與圖片 media ID，再用 --image-url <ID> … --caption \"…\" 重跑。",
+                file=sys.stderr,
+            )
         return 2
     except Exception as e:  # noqa: BLE001
         print(f"✗ 擷取失敗：{e}", file=sys.stderr)

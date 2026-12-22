@@ -72,8 +72,10 @@ python3 scripts/backend.py status
 使用者也可以**直接丟一個 IG / 推特 / FB 貼文網址**（或連同貼文文字一起貼上），
 要你把那則貼文的圖擷取進庫。用 `scripts/fetch_post.py`，**完全不需要任何 API key**：
 
-- **Twitter / X**：走公開的 syndication endpoint（給「嵌入推文」用的），免登入、免申請 token。
-  **圖 + 貼文文字(caption) + 作者**都抓得到，多圖也完整。最穩。
+- **Twitter / X**：⚠ **2026-12-21 起改走「瀏覽器路線」**（見下方小節）。原本的 syndication endpoint
+  現在對腳本一律回 `403 Forbidden`——官方嵌入元件的請求多了一組混淆簽章參數，**不是限流，
+  等待或重試都沒用，也不要去逆向偽造那組參數**。瀏覽器路線一樣免登入，
+  **圖（原圖）+ 貼文文字(caption) + 作者**都拿得到，多圖也完整。
 - **Instagram**：走免登入的 `/p/<code>/media/?size=l`（會轉址到實際圖檔）。
   ⚠ **誠實的限制**：IG 現在的貼文/embed 頁是 JS 殼，HTML 不再內嵌圖網址，所以免登入
   **只拿得到封面那一張**，且**抓不到 caption**。私人/已下架/限流會抓不到——遇到就明講。
@@ -81,12 +83,14 @@ python3 scripts/backend.py status
   **幾乎抓不到**（腳本會 best-effort 試、濾掉頭像，多半 0 張並明確報錯）。FB 的正解是
   `--gallery-dl --cookies-from-browser <瀏覽器>`：借**你瀏覽器平常的登入態**擷取，
   **這仍然不需要任何 API key / 開發者 token**。caption 一樣請用 `--caption` 自己貼。
+  若你有內建瀏覽器且使用者已在裡面登入 FB，也可以走下方的「瀏覽器路線」。
 
 只用 Python 標準庫，零安裝（FB 走 gallery-dl 那條才需要 `pip install gallery-dl`）。流程：
 
 ```bash
-# Twitter/X：圖 + caption 都自動抓，直接吐入庫 manifest 骨架
+# Twitter/X：瀏覽器路線——先用瀏覽器讀出 caption 與圖片 media ID，再交給腳本下載原圖
 python3 scripts/fetch_post.py "<推文網址>" \
+    --image-url <mediaID_1> --image-url <mediaID_2> --caption "頁面上讀到的貼文文字" \
     --out /tmp/poseplanner/ --manifest-skeleton
 
 # Instagram：圖自動抓（封面），caption 請把使用者貼上的貼文文字用 --caption 傳進去
@@ -100,12 +104,35 @@ python3 scripts/fetch_post.py "<FB貼文網址>" --gallery-dl --cookies-from-bro
 
 - 圖會下載到 `/tmp/poseplanner/`，骨架裡每筆的 `image` 指向下載好的本地圖、
   `source` 是正規化後的貼文網址、`description` 是待補的 TODO（**caption 會附在括號裡當輔助 context**）。
-- **「貼文輸入」**：使用者常會連貼文文字一起貼給你。Twitter 的 caption 會自動帶出；
+- **「貼文輸入」**：使用者常會連貼文文字一起貼給你。Twitter 的 caption 從嵌入頁讀出後用 `--caption` 帶入；
   **IG 的 caption 抓不到，請把使用者貼的那段文字用 `--caption "…"` 傳進去**（或自己填進骨架）。
 - 拿到骨架後，**照下面正常入庫流程的第 2 步親自看每一張圖**，把 `description` 改寫成真正的動作敘述、
   補上 `tags`（caption 只是輔助，標籤仍以你看到的畫面為準，別照抄貼文文案）。
 - 然後就跟手動加圖一樣：寫成 `_ingest.json` → 依後端入庫（第 3～5 步）。
 - 使用者只貼**文字沒網址**時：沒有可擷取的圖，請他改附圖片走一般入庫；caption 文字可作為敘述參考。
+
+### 瀏覽器路線（X 必用；FB 可用）
+
+圖片網址由你用**瀏覽器工具**從貼文頁讀出，`fetch_post.py --image-url` 只負責下載、命名、吐骨架。
+
+**Twitter / X**（免登入）：
+
+1. 從網址取推文 ID（`/status/<ID>`），用瀏覽器開官方嵌入頁
+   `https://platform.twitter.com/embed/Tweet.html?id=<ID>`。
+2. 頁面與圖片是**延遲載入**，常要等 10～15 秒；先截一張圖再讀 DOM 比較穩。
+   **空白頁不代表貼文不存在**，多等一下再判斷。
+3. 讀 `document.body.innerText` 拿作者、caption、內文標註的 @帳號（攝影師等）。
+4. 讀所有 `<img>` 的 `src`，含 `pbs.twimg.com/media/` 的就是貼文圖；`/media/` 後面那段是 media ID。
+5. 把 media ID（或完整 `src`）逐一用 `--image-url` 傳給腳本，它會自動換成 `name=orig` 原圖。
+6. 等了還是只有空白、或頁面顯示貼文無法顯示：多半是鎖推、已刪或敏感內容，**據實回報**。
+
+**Facebook**（需要使用者已在該瀏覽器登入 FB）：
+
+1. 直接用瀏覽器開貼文網址，貼文會以對話框顯示。
+2. 讀對話框（`[role="dialog"]`）內 `src` 含 `fbcdn` 且寬度 ≥ 300 的 `<img>`，完整 `src`
+   （含簽章參數，**不要改動**）逐一用 `--image-url "<src>"` 傳給腳本。
+3. 這樣拿到的是頁面顯示用的尺寸（長邊約 960～1200px），不是原圖；要更大需逐張點開相片檢視。
+4. 只讀這一則貼文，**不要在使用者的帳號上做任何其他操作**。
 
 > 後援：環境若裝了 `gallery-dl`，可加 `--gallery-dl`——IG 多圖 carousel / FB 貼文圖 / 自動
 > caption 要靠它，搭配 `--cookies-from-browser <瀏覽器>` 借登入態（FB 幾乎必備）。擷取失敗
@@ -389,7 +416,7 @@ python3 scripts/make_plan.py --plan plan.json --pdf 拍攝計劃.pdf --embed --m
 - `scripts/add_pose.py`：本機圖庫核心。`ingest`（manifest 入庫）/ `add`（單張）/ `delete`（刪 pose，
   預設 dry-run、`--confirm` 才刪）/ `compact`（遷移：匯入舊 Drive fragments）/ `stats` / `init`。**已實作**。
 - `scripts/fetch_post.py`：從 IG / Twitter-X / Facebook 貼文擷取圖片 + caption（免 API key；
-  Twitter/IG 純標準庫，FB 走 gallery-dl + 瀏覽器 cookies）。**已實作**。
+  IG 純標準庫；X 走瀏覽器路線 + `--image-url`；FB 走 gallery-dl + 瀏覽器 cookies 或瀏覽器路線）。**已實作**。
 - `scripts/search.py`：tag 篩選 + Claude 語意挑選（選配向量 KNN）；`--json` 拿候選、
   `--ids 7,3,12 --table` 把選中的圖（保留順序、含縮圖）印成 Markdown 表直接貼進對話。**已實作**。
 - `scripts/vecdb.py`：sqlite-vec 載入層（挑平台二進位、必要時 re-exec 到可用 python）。
